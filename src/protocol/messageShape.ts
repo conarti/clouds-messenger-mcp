@@ -179,9 +179,18 @@ function applyMentions(text: string, names: ReadonlyMap<string, string>): string
   });
 }
 
-/** Адрес ссылки: он лежит в `payload.url`, а текст сообщения в `body` рядом */
-function linkOf(inner: Record<string, unknown> | undefined): MessageLink | undefined {
-  const url = stringOr(asObject(inner?.['payload'])?.['url']);
+/**
+ * Адрес ссылки: у `message_new` типа `link` он лежит в `inner.payload.url`, а у
+ * расшифрованного `app_event` (`bot_notification`) лежит в `inner.link.url`.
+ */
+function linkOf(
+  inner: Record<string, unknown> | undefined,
+  innerType: string | undefined,
+): MessageLink | undefined {
+  const url =
+    innerType === LINK_EVENT_TYPE
+      ? stringOr(asObject(inner?.['payload'])?.['url'])
+      : stringOr(asObject(inner?.['link'])?.['url']);
   return url === undefined ? undefined : { url };
 }
 
@@ -232,16 +241,20 @@ export function normalizeEvent(rawEvent: unknown, decrypted?: DecryptedPart): Me
   const inner = decrypted?.inner;
   const from = stringOr(inner?.['from']) ?? stringOr(event['sender']);
   const timestamp = isoOrAbsent(inner?.['timestamp']) ?? isoOrAbsent(event['inserted_at']);
-  const innerType = stringOr(inner?.['type']);
+  const innerType =
+    inner === undefined
+      ? undefined
+      : (stringOr(inner['type']) ?? stringOr(asObject(event['payload'])?.['event_type']));
   /*
-   * Текст живёт в `body` у ЛЮБОГО события, которое его несёт: живьём это `text` и `link`,
-   * а у файловых событий поля `body` просто нет, и сверять тип отдельно незачем. Сверка по
-   * типу как раз и стоила сообщениям со ссылкой их текста: тип был не тот, текст был на месте.
+   * Текст живёт в `body` у ЛЮБОГО события, которое его несёт: живьём это `text`, `link` и
+   * `bot_notification`, а у файловых событий поля `body` просто нет, и сверять тип отдельно
+   * незачем. Сверка по типу как раз и стоила сообщениям со ссылкой их текста: тип был не
+   * тот, текст был на месте.
    */
   const mentions = parseMentions(inner);
   const rawText = stringOr(inner?.['body']);
   const text = rawText === undefined ? undefined : applyMentions(rawText, mentions.names);
-  const link = innerType === LINK_EVENT_TYPE ? linkOf(inner) : undefined;
+  const link = linkOf(inner, innerType);
   /* Вложения и реакции разбираются своими модулями: их же читают инструменты напрямую */
   const attachments = extractAttachments(inner);
   const reactions = extractReactions(event);

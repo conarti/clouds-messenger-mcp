@@ -28,6 +28,14 @@ export const SELF_CHAT_TYPE = 'notes';
 /** `chat_type` личного чата: собеседник ровно один, и имя чата это его имя */
 export const PERSONAL_CHAT_TYPE = 'chat';
 
+/** `chat_type` личного чата с ботом BotX: имя бота тоже лежит в справке о профилях */
+const BOTX_CHAT_TYPE = 'botx';
+
+/** Личный чат с человеком либо ботом: имя приходит заглушкой и берётся из справки о профилях */
+function isDirectPeerChat(kind: string): boolean {
+  return kind === PERSONAL_CHAT_TYPE || kind === BOTX_CHAT_TYPE;
+}
+
 /** Внутренняя запись чата: всё, что нужно слоям протокола и адресации */
 export interface ChatRecord {
   /** `group_chat_id` как есть: единый UUID чата любого вида */
@@ -182,7 +190,7 @@ export type PeerNamesDeps = ProfilesDeps & { auth: AuthProvider };
 
 /** Собеседник это участник, не равный мне; в чате не на двоих собеседника нет */
 function peerHuidOf(record: ChatRecord, myHuid: string): string | undefined {
-  if (record.kind !== PERSONAL_CHAT_TYPE) {
+  if (!isDirectPeerChat(record.kind)) {
     return undefined;
   }
   const others = record.member_huids.filter((huid) => huid !== myHuid);
@@ -205,7 +213,7 @@ export async function resolvePeerNames(
   deps: PeerNamesDeps,
   records: readonly ChatRecord[],
 ): Promise<ChatRecord[]> {
-  if (!records.some((record) => record.kind === PERSONAL_CHAT_TYPE)) {
+  if (!records.some((record) => isDirectPeerChat(record.kind))) {
     return [...records];
   }
 

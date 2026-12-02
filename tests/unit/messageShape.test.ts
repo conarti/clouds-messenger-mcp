@@ -394,3 +394,68 @@ describe('связь ответа', () => {
     expect(message?.reply_to).toEqual({ message_id: QUOTED_ID });
   });
 });
+
+describe('событие бота BotX (app_event / bot_notification)', () => {
+  function rawAppEvent(eventSubType = 'bot_notification'): Record<string, unknown> {
+    return {
+      sync_id: '5b2c8e10-7d44-4c1a-8f9b-2a6e0c3d5f90',
+      group_chat_id: POLYGON_CHAT_ID,
+      event_type: 'app_event',
+      inserted_at: '2026-09-08T07:20:00.000000Z',
+      sender: PEER_HUID,
+      read_by: [],
+      payload: {
+        event: 'синтетический-шифротекст',
+        event_type: eventSubType,
+        meta: {},
+      },
+    };
+  }
+
+  it('берёт текст из body, тип из payload.event_type, автора и время из внешнего события', () => {
+    const message = normalizeEvent(rawAppEvent(), {
+      inner: {
+        status: 'ok',
+        body: 'Заявка создана',
+        link: null,
+        reply: null,
+        files: [],
+        mentions: [],
+      },
+    });
+
+    expect(message?.event_type).toBe('app_event');
+    expect(message?.type).toBe('bot_notification');
+    expect(message?.text).toBe('Заявка создана');
+    expect(message?.from).toBe(PEER_HUID);
+    expect(message?.timestamp).toBe('2026-09-08T07:20:00.000Z');
+    expect(Object.keys(message ?? {})).not.toContain('link');
+  });
+
+  it('извлекает ссылку из inner.link.url, если бот прислал карточку со ссылкой', () => {
+    const message = normalizeEvent(rawAppEvent(), {
+      inner: {
+        status: 'ok',
+        body: 'Открыть обращение',
+        link: {
+          url: 'https://example.test/tickets/42',
+          url_title: 'Бот поддержки',
+          url_text: 'Описание',
+        },
+      },
+    });
+
+    expect(message?.link).toEqual({ url: 'https://example.test/tickets/42' });
+  });
+
+  it('без расшифровки тип не подставляется из внешнего payload, а decrypt_error сохраняется', () => {
+    const message = normalizeEvent(rawAppEvent(), {
+      error: '[client] decrypt: отказ',
+    });
+
+    expect(message?.event_type).toBe('app_event');
+    expect(message?.type).toBeUndefined();
+    expect(message?.text).toBeUndefined();
+    expect(message?.decrypt_error).toBe('[client] decrypt: отказ');
+  });
+});

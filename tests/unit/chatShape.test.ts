@@ -264,6 +264,43 @@ describe('имена собеседников личных чатов', () => {
     expect(probe.rest.calls).toHaveLength(0);
   });
 
+  it('подставляет имя бота из справки для чата вида botx', async () => {
+    const probe = createPeerProbe();
+    const botChat = normalizeChat(
+      makeRawChat({
+        chatId: OTHER_CHAT_ID,
+        name: 'botx personal chat',
+        chatType: 'botx',
+        memberHuids: [MY_HUID, PEER_HUID],
+      }),
+    );
+
+    const [resolved] = await resolvePeerNames(probe.deps, [botChat!]);
+
+    expect(resolved?.name).toBe('Тестов Тест Тестович');
+    expect(resolved?.kind).toBe('botx');
+    expect(resolved?.peer_huid).toBe(PEER_HUID);
+    expect(resolved?.peer?.name).toBe('Тестов Тест Тестович');
+  });
+
+  it('чат botx без профиля оставляет серверное имя и несёт peer_huid бота', async () => {
+    const probe = createPeerProbe();
+    const botChat = normalizeChat(
+      makeRawChat({
+        chatId: OTHER_CHAT_ID,
+        name: 'botx personal chat',
+        chatType: 'botx',
+        memberHuids: [MY_HUID, NAMELESS_PEER_HUID],
+      }),
+    );
+
+    const [resolved] = await resolvePeerNames(probe.deps, [botChat!]);
+
+    expect(resolved?.name).toBe('botx personal chat');
+    expect(resolved?.peer_huid).toBe(NAMELESS_PEER_HUID);
+    expect(resolved?.peer).toBeUndefined();
+  });
+
   it('весь список спрашивается одним обращением, а не по чату за раз', async () => {
     const probe = createPeerProbe();
 

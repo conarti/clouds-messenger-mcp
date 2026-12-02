@@ -79,6 +79,15 @@ export const DECRYPT_RETRY_NEXT_STEP =
   'часть событий не расшифрована из-за отказа службы ключей, обрыва сокета либо устаревшей ' +
   'сессии, а не из-за ключей переписки: повторите вызов позже тем же курсором';
 
+/**
+ * Шифротекст события: у `message_new` он лежит строкой прямо в `event.payload`, а у событий
+ * BotX (`app_event`, живьём `bot_notification`) он лежит в `event.payload.event` внутри обёртки
+ * `{ event, event_type, meta }`.
+ */
+function ciphertextPayloadOf(event: Record<string, unknown>): string | undefined {
+  return stringOr(event['payload']) ?? stringOr(asObject(event['payload'])?.['event']);
+}
+
 /** Собирает ссылку на зашифрованное событие; неполное событие расшифровке не подлежит */
 function toEncryptedRef(event: Record<string, unknown>): EncryptedEventRef | undefined {
   const key = asObject(event['key']);
@@ -88,7 +97,7 @@ function toEncryptedRef(event: Record<string, unknown>): EncryptedEventRef | und
   const keyId = stringOr(key?.['key_id']);
   const keyBody = stringOr(key?.['key']);
   const algo = stringOr(key?.['algo']);
-  const payload = stringOr(event['payload']);
+  const payload = ciphertextPayloadOf(event);
   if (
     groupChatId === undefined ||
     syncId === undefined ||

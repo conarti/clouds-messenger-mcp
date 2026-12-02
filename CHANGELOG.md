@@ -1,3 +1,10 @@
+# [0.6.0](https://github.com/conarti/clouds-messenger-mcp/compare/v0.5.0...v0.6.0) (2026-12-02)
+
+
+### Features
+
+* расшифровка app_event и имена чатов ботов BotX ([7a7ad2c](https://github.com/conarti/clouds-messenger-mcp/commit/7a7ad2c0129707a9e8e882c5d1435f4d719626e6))
+
 # [0.5.0](https://github.com/conarti/clouds-messenger-mcp/compare/v0.4.0...v0.5.0) (2026-10-01)
 
 

@@ -1,3 +1,10 @@
+# [0.7.0](https://github.com/conarti/clouds-messenger-mcp/compare/v0.6.0...v0.7.0) (2026-12-23)
+
+
+### Features
+
+* создание нового треда в send_message и threads_enabled в list_chats ([bf70e0d](https://github.com/conarti/clouds-messenger-mcp/commit/bf70e0dc5693720dadba293ad2f2b2d552f07a0f))
+
 # [0.6.0](https://github.com/conarti/clouds-messenger-mcp/compare/v0.5.0...v0.6.0) (2026-12-02)
 
 

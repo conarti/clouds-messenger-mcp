@@ -48,6 +48,8 @@ export interface ChatRecord {
   last_activity?: string;
   /** `message_pinned_sync_id`: адрес закреплённого сообщения */
   pinned_message_id?: string;
+  /** `threads_enabled`: разрешено ли в этом чате заводить треды */
+  threads_enabled?: boolean;
   /** `chat.keys`: получатели обёртки контент-ключа, нужны отправке и наружу не уходят */
   key_ids: string[];
   /**
@@ -92,6 +94,8 @@ export interface Chat {
   unread_count: number;
   unread: boolean;
   pinned_message_id?: string;
+  /** Разрешено ли в чате начинать треды: у групп и каналов обычно true, у личек false */
+  threads_enabled?: boolean;
   /** Есть только у личного чата: адрес человека, которым он адресуется в справке */
   peer_huid?: string;
   peer?: ChatPeer;
@@ -140,6 +144,8 @@ export function normalizeChat(raw: unknown): ChatRecord | undefined {
   const membersCount = numberOr(chat['members_count']);
   const lastActivity = isoOrAbsent(chat['updated_at']);
   const pinnedMessageId = stringOr(chat['message_pinned_sync_id']);
+  const threadsEnabled =
+    typeof chat['threads_enabled'] === 'boolean' ? chat['threads_enabled'] : undefined;
 
   return {
     chat_id: chatId,
@@ -148,6 +154,7 @@ export function normalizeChat(raw: unknown): ChatRecord | undefined {
     ...(membersCount !== undefined ? { members_count: membersCount } : {}),
     ...(lastActivity !== undefined ? { last_activity: lastActivity } : {}),
     ...(pinnedMessageId !== undefined ? { pinned_message_id: pinnedMessageId } : {}),
+    ...(threadsEnabled !== undefined ? { threads_enabled: threadsEnabled } : {}),
     key_ids: stringsOf(chat['keys']),
     member_huids: stringsOf(chat['member_huids']),
     is_self: kind === SELF_CHAT_TYPE,
@@ -180,6 +187,7 @@ export function toPublicChat(record: ChatRecord, unreadCount: number): Chat {
     unread_count: unreadCount,
     unread: unreadCount > 0,
     ...(record.pinned_message_id !== undefined ? { pinned_message_id: record.pinned_message_id } : {}),
+    ...(record.threads_enabled !== undefined ? { threads_enabled: record.threads_enabled } : {}),
     ...(record.peer_huid !== undefined ? { peer_huid: record.peer_huid } : {}),
     ...(record.peer !== undefined ? { peer: record.peer } : {}),
   };

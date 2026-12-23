@@ -75,7 +75,20 @@ describe('нормализация чата', () => {
     expect(record?.last_activity).toBe('2026-09-08T07:14:30.370Z');
     expect(record?.pinned_message_id).toBe('11111111-1111-4111-8111-111111111111');
     expect(record?.key_ids).toEqual(['recipient-key-id-a', 'recipient-key-id-b']);
+    expect(record?.threads_enabled).toBe(false);
     expect(record?.is_self).toBe(false);
+  });
+
+  it('переносит threads_enabled в запись и в публичную выдачу, а без поля ключа нет', () => {
+    const enabled = normalizeChat(
+      makeRawChat({ chatId: OTHER_CHAT_ID, chatType: 'group_chat', threadsEnabled: true }),
+    );
+    const absent = normalizeChat({ group_chat_id: POLYGON_CHAT_ID, chat_type: 'group_chat' });
+
+    expect(enabled?.threads_enabled).toBe(true);
+    expect(toPublicChat(enabled!, 0).threads_enabled).toBe(true);
+    expect(absent?.threads_enabled).toBeUndefined();
+    expect(Object.keys(toPublicChat(absent!, 0))).not.toContain('threads_enabled');
   });
 
   it('не отдаёт запись, которую нечем адресовать', () => {

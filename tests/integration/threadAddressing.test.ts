@@ -17,11 +17,16 @@ import type { DownloadAttachmentResult } from '../../src/mcp/tools/downloadAttac
 import type { GetMessageResult } from '../../src/mcp/tools/getMessage.js';
 import type { GetMessageContextResult } from '../../src/mcp/tools/getMessageContext.js';
 import type { GetThreadResult } from '../../src/mcp/tools/getThread.js';
+import type { ListChatsResult } from '../../src/mcp/tools/listChats.js';
 import type { SendMessageResult } from '../../src/mcp/tools/sendMessage.js';
 import { EVENT_INFO_EVENT } from '../../src/protocol/eventInfo.js';
 import { EVENTS_HISTORY_EVENT } from '../../src/protocol/history.js';
 import { MESSAGE_NEW_EVENT } from '../../src/protocol/mutations.js';
-import { THREAD_INFO_EVENT, THREAD_LIST_EVENT } from '../../src/protocol/threads.js';
+import {
+  THREAD_INFO_EVENT,
+  THREAD_LIST_EVENT,
+  THREAD_NEW_EVENT,
+} from '../../src/protocol/threads.js';
 import { makeKeyRing, type KeyRing } from '../helpers/cryptoFixtures.js';
 import {
   MY_HUID,
@@ -52,6 +57,8 @@ const QUOTED_ID = syncId(21);
 const IMAGE_ID = syncId(22);
 /** Сообщение «Избранного»: адресное чтение его находит, но ни «Дежурке», ни её тредам оно не принадлежит */
 const UNRELATED_ID = syncId(23);
+/** Сообщение «Дежурки», от которого тред ещё НЕ начат */
+const NEW_THREAD_STARTER_ID = syncId(24);
 
 interface SentPayload {
   keys: Array<{ key_id: string; key: string; algo: string }>;
@@ -180,17 +187,39 @@ beforeEach(async () => {
         body: 'заметка себе',
       }),
     }),
+    await makeHistoryEvent({
+      syncId: NEW_THREAD_STARTER_ID,
+      groupChatId: OTHER_CHAT_ID,
+      insertedAt: '2026-09-17T08:03:00.000Z',
+      sender: PEER_HUID,
+      senderKeyId: ring.sender.keyId,
+      senderPrivateKey: ring.sender.privateKey,
+      recipient: ring.recipients[0],
+      inner: makeInnerText({
+        msgId: NEW_THREAD_STARTER_ID,
+        from: PEER_HUID,
+        timestamp: '2026-09-17T08:03:00.000Z',
+        groupChatId: OTHER_CHAT_ID,
+        body: 'сообщение в группе без треда',
+      }),
+    }),
   ];
   fileServiceCalls = [];
   downloadsDir = await mkdtemp(join(tmpdir(), 'clouds-thread-downloads-'));
   server = await startToolServer({
     ring,
     chats: [
-      makeRawChat({ chatId: POLYGON_CHAT_ID, name: 'Избранное', chatType: 'notes' }),
+      makeRawChat({
+        chatId: POLYGON_CHAT_ID,
+        name: 'Избранное',
+        chatType: 'notes',
+        threadsEnabled: false,
+      }),
       makeRawChat({
         chatId: OTHER_CHAT_ID,
         name: 'Дежурка',
         chatType: 'group_chat',
+        threadsEnabled: true,
         keys: [ring.recipients[0].keyId],
         memberHuids: [MY_HUID, PEER_HUID],
       }),
@@ -232,6 +261,23 @@ beforeEach(async () => {
     response: { inserted_at: INSERTED_AT },
   }));
   server.mock.respondToTopic(`groupchat:${ORPHAN_THREAD_ID}`, MESSAGE_NEW_EVENT, () => ({
+    status: 'ok',
+    response: { inserted_at: INSERTED_AT },
+  }));
+  server.mock.respondToTopic(`groupchat:${OTHER_CHAT_ID}`, THREAD_NEW_EVENT, (frame) => {
+    const sync = (frame.payload as Record<string, unknown>)['sync_id'] as string;
+    return {
+      status: 'ok',
+      response: {
+        [THREAD_NEW_EVENT]: {
+          ...threadInfo(sync, OTHER_CHAT_ID),
+          counter: 0,
+          active: true,
+        },
+      },
+    };
+  });
+  server.mock.respondToTopic(`groupchat:${NEW_THREAD_STARTER_ID}`, MESSAGE_NEW_EVENT, () => ({
     status: 'ok',
     response: { inserted_at: INSERTED_AT },
   }));
@@ -368,6 +414,131 @@ describe('send_message в тред', () => {
     expect(payload.parent_chat_id).toBe(ABSENT_PARENT_ID);
     expect(Object.keys(payload)).not.toContain('chat_name');
     expect(singleSent().keys).toHaveLength(2);
+  });
+
+  it('message_id сообщения без треда создаёт тред (thread_new) и отправляет туда первое сообщение', async () => {
+    const payload = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: NEW_THREAD_STARTER_ID,
+      text: `@${AUTHOR_NAME} обсудим здесь`,
+      mentions: [PEER_HUID],
+    });
+    if (payload.status !== 'sent') {
+      throw new Error(`ожидалась отправка, пришло ${payload.status}`);
+    }
+
+    expect(payload.chat_id).toBe(NEW_THREAD_STARTER_ID);
+    expect(payload.parent_chat_id).toBe(OTHER_CHAT_ID);
+    expect(payload.chat_name).toBe('Дежурка');
+    expect(payload.thread_created).toBe(true);
+    expect(payload.mentions).toEqual([{ huid: PEER_HUID, name: AUTHOR_NAME }]);
+
+    const createdFrames = server.mock.framesOf(THREAD_NEW_EVENT);
+    expect(createdFrames).toHaveLength(1);
+    expect(createdFrames[0]?.topic).toBe(`groupchat:${OTHER_CHAT_ID}`);
+    expect(createdFrames[0]?.payload).toEqual({ sync_id: NEW_THREAD_STARTER_ID });
+
+    const messageFrames = server.mock.framesOf(MESSAGE_NEW_EVENT);
+    expect(messageFrames.map((frame) => frame.topic)).toEqual([
+      `groupchat:${NEW_THREAD_STARTER_ID}`,
+    ]);
+    const sent = singleSent();
+    expect(sent.group_chat_id).toBe(NEW_THREAD_STARTER_ID);
+    expect(sent.keys.map((entry) => entry.key_id)).toEqual([
+      ring.recipients[0].keyId,
+      ring.recipients[1].keyId,
+    ]);
+    const inner = decryptSent(sent, 1);
+    expect(inner['group_chat_id']).toBe(NEW_THREAD_STARTER_ID);
+    const mentionId = /@\{mention:([0-9a-f-]{36})\}/.exec(String(inner['body']))?.[1] ?? '';
+    expect(inner['mentions']).toEqual(
+      makeMentions([{ mentionId, huid: PEER_HUID, name: AUTHOR_NAME }]),
+    );
+  });
+
+  it('существующий тред по message_id не шлёт thread_new и не ставит thread_created', async () => {
+    const payload = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: THREAD_ID,
+      text: 'продолжение треда',
+    });
+    if (payload.status !== 'sent') {
+      throw new Error(`ожидалась отправка, пришло ${payload.status}`);
+    }
+
+    expect(payload.thread_created).toBeUndefined();
+    expect(server.mock.framesOf(THREAD_NEW_EVENT)).toHaveLength(0);
+    expect(sentFrames()).toHaveLength(1);
+  });
+
+  it('thread_id остаётся строгим: на сообщении без треда даёт thread_not_found без создания', async () => {
+    const payload = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      thread_id: NEW_THREAD_STARTER_ID,
+      text: 'не должно создать тред',
+    });
+
+    expect(payload.status).toBe('thread_not_found');
+    expect(server.mock.framesOf(THREAD_NEW_EVENT)).toHaveLength(0);
+    expect(sentFrames()).toHaveLength(0);
+  });
+
+  it('предметные отказы при попытке создать тред: ноль thread_new и ноль message_new', async () => {
+    const disabled = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Избранное',
+      message_id: UNRELATED_ID,
+      text: 'в заметках тредов нет',
+    });
+    const nested = await server.callTool<SendMessageResult>('send_message', {
+      chat: THREAD_ID,
+      message_id: QUOTED_ID,
+      text: 'вложенный тред запрещён',
+    });
+    const withReply = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: NEW_THREAD_STARTER_ID,
+      reply_to: NEW_THREAD_STARTER_ID,
+      text: 'цитата в пустом треде',
+    });
+    const missingMessage = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: UNKNOWN_ID,
+      text: 'нет такого сообщения',
+    });
+    const foreignMessage = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: UNRELATED_ID,
+      text: 'чужое сообщение',
+    });
+    const messageInsideThread = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: QUOTED_ID,
+      text: 'сообщение уже внутри треда',
+    });
+    const badMention = await server.callTool<SendMessageResult>('send_message', {
+      chat: 'Дежурка',
+      message_id: NEW_THREAD_STARTER_ID,
+      text: 'без упоминания в тексте',
+      mentions: [PEER_HUID],
+    });
+
+    expect(disabled.status).toBe('threads_not_supported');
+    expect(nested.status).toBe('threads_not_supported');
+    expect(withReply.status).toBe('invalid_input');
+    expect(missingMessage.status).toBe('message_not_found');
+    expect(foreignMessage.status).toBe('message_not_found');
+    expect(messageInsideThread.status).toBe('message_not_found');
+    expect(badMention.status).toBe('mention_not_in_text');
+    expect(server.mock.framesOf(THREAD_NEW_EVENT)).toHaveLength(0);
+    expect(sentFrames()).toHaveLength(0);
+  });
+
+  it('list_chats отдаёт threads_enabled для каждого чата', async () => {
+    const listed = await server.callTool<ListChatsResult>('list_chats', {});
+    const byName = new Map(listed.chats.map((chat) => [chat.name, chat]));
+
+    expect(byName.get('Дежурка')?.threads_enabled).toBe(true);
+    expect(byName.get('Избранное')?.threads_enabled).toBe(false);
   });
 });
 

@@ -57,6 +57,7 @@ const WIRE_LITERALS = [
   'get_chat_list_base_changes',
   'get_unread_counters',
   'thread_list',
+  'thread_new',
   'event_info',
   'authenticate',
   'phx_reply',

@@ -18,6 +18,8 @@ import { PhoenixReplyError } from '../../src/transport/ws/PhoenixClient.js';
 import {
   THREAD_INFO_EVENT,
   THREAD_LIST_EVENT,
+  THREAD_NEW_EVENT,
+  createThread,
   fetchThreadInfo,
   fetchThreadList,
   findThread,
@@ -36,6 +38,7 @@ interface RecordedCall {
   topic: string;
   event: string;
   payload: Record<string, unknown>;
+  options?: { retry?: boolean };
 }
 
 function forbidden(what: string): () => never {
@@ -74,8 +77,18 @@ type Responder = (call: RecordedCall) => unknown;
 function createDeps(responder: Responder): { deps: ToolDeps; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const ws: PhoenixClient = {
-    request: (async (topic: string, event: string, payload: unknown) => {
-      const call: RecordedCall = { topic, event, payload: payload as Record<string, unknown> };
+    request: (async (
+      topic: string,
+      event: string,
+      payload: unknown,
+      options?: { retry?: boolean },
+    ) => {
+      const call: RecordedCall = {
+        topic,
+        event,
+        payload: payload as Record<string, unknown>,
+        ...(options !== undefined ? { options } : {}),
+      };
       calls.push(call);
       return responder(call);
     }) as PhoenixClient['request'],
@@ -279,6 +292,53 @@ describe('findThread', () => {
     const { deps } = createDeps(threadServer([]));
 
     expect(await findThread(deps, { chatId: POLYGON_CHAT_ID, threadId: THREAD_ID })).toBeUndefined();
+  });
+});
+
+describe('createThread', () => {
+  it('шлёт thread_new в топик родителя без повтора и нормализует созданный тред', async () => {
+    const { deps, calls } = createDeps(() => ({
+      [THREAD_NEW_EVENT]: {
+        ...rawThread(THREAD_ID, OTHER_CHAT_ID),
+        counter: 0,
+        last_event_sync_id: null,
+        last_event_inserted_at: null,
+        active: true,
+      },
+    }));
+
+    const created = await createThread(deps, { chatId: OTHER_CHAT_ID, messageId: THREAD_ID });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.topic).toBe(`groupchat:${OTHER_CHAT_ID}`);
+    expect(calls[0]?.event).toBe(THREAD_NEW_EVENT);
+    expect(calls[0]?.payload).toEqual({ sync_id: THREAD_ID });
+    expect(calls[0]?.options).toEqual({ retry: false });
+    expect(created).toMatchObject({
+      thread_id: THREAD_ID,
+      chat_id: OTHER_CHAT_ID,
+      replies_count: 0,
+      key_ids: ['recipient-key-id-a'],
+      active: true,
+    });
+  });
+
+  it('бросает ошибку, если сервер подтвердил thread_new без нормализуемой записи', async () => {
+    const { deps } = createDeps(() => ({ [THREAD_NEW_EVENT]: { counter: 0 } }));
+
+    await expect(
+      createThread(deps, { chatId: OTHER_CHAT_ID, messageId: THREAD_ID }),
+    ).rejects.toThrow(/не вернул запись треда/);
+  });
+
+  it('пробрасывает отказ сервера на thread_new', async () => {
+    const { deps } = createDeps((call) => {
+      throw new PhoenixReplyError('not_allowed', call.topic, call.event, { error: 'not_allowed' });
+    });
+
+    await expect(
+      createThread(deps, { chatId: OTHER_CHAT_ID, messageId: THREAD_ID }),
+    ).rejects.toBeInstanceOf(PhoenixReplyError);
   });
 });
 

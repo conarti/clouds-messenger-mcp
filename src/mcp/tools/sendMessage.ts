@@ -14,9 +14,12 @@
  *
  * ТРЕД ЭТО ЧАТ И ДЛЯ ОТПРАВКИ. Кадр в тред снят с официального клиента: обычный `message_new`
  * в топике треда, адрес треда и во внешней нагрузке, и во внутреннем событии, получатели это
- * ключи треда, никакой метки родителя. Поэтому тред адресуется так же, как в `get_thread`:
- * адресом треда в `chat`, либо родительским чатом плюс `thread_id` или `message_id`.
- * `thread_join` при этом не отправляется никогда.
+ * ключи треда, никакой метки родителя. В существующий тред пишут адресом треда в `chat`, либо
+ * родительским чатом плюс `thread_id` или `message_id`. Если передан `message_id` сообщения
+ * родительского чата без начатого треда, сервер проверяет `threads_enabled`, наличие самого
+ * сообщения в чате и валидность остальных параметров, затем создаёт тред (`thread_new`) и
+ * сразу отправляет туда первое сообщение. `thread_id` остаётся строгим: несуществующий тред
+ * даёт `thread_not_found` без создания. `thread_join` не отправляется никогда.
  *
  * Ошибкой MCP наружу уходит только отказ сервера, потому что чинить его вызывающему нечем.
  */
@@ -35,11 +38,16 @@ import {
   type ReplyLink,
 } from '../../protocol/mutations.js';
 import { fetchProfilesByHuids } from '../../protocol/profiles.js';
-import { findThread } from '../../protocol/threads.js';
+import { createThread, findThread } from '../../protocol/threads.js';
 import { stringOr } from '../../util/json.js';
 import { createRequestId } from '../../transport/requestId.js';
 import type { ToolDeps } from './deps.js';
 import type { ThreadNotFound } from './getThread.js';
+import {
+  messageNotFound,
+  type MessageInputInvalid,
+  type MessageNotFound,
+} from './messageFailure.js';
 
 export interface SendMessageInput {
   chat: string;
@@ -64,6 +72,8 @@ export interface SendMessageSent {
   chat_name?: string;
   /** Есть только у отправки в тред: тогда chat_id это адрес треда, а здесь его родитель */
   parent_chat_id?: string;
+  /** Есть только когда этот вызов создал новый тред перед отправкой первого сообщения */
+  thread_created?: true;
   /** Идентификатор отправки: он же адрес сообщения в истории */
   message_id: string;
   /** Метка сервера; отсутствует, если сервер её не прислал */
@@ -106,6 +116,13 @@ export interface MentionNotInText {
   next_step: string;
 }
 
+/** В чате отключены треды либо попытка начать вложенный тред внутри треда */
+export interface ThreadsNotSupported {
+  status: 'threads_not_supported';
+  reason: string;
+  next_step: string;
+}
+
 export type MentionFailure = MentionNotFound | AmbiguousMention | MentionNotInText;
 
 export type SendMessageResult =
@@ -113,36 +130,108 @@ export type SendMessageResult =
   | ReplyTargetNotFound
   | MentionFailure
   | ThreadNotFound
+  | ThreadsNotSupported
+  | MessageNotFound
+  | MessageInputInvalid
   | ChatResolveFailure;
 
 const THREAD_NOT_FOUND_NEXT_STEP =
   'адрес треда это message_id (sync_id) стартового сообщения, его видно по полю thread в ' +
-  'истории чата; передайте его в thread_id вместе с родительским чатом в chat, либо сам адрес ' +
-  'треда в chat';
+  'истории чата; для отправки в существующий тред передайте его в thread_id (или в chat), ' +
+  'а чтобы автоматически создать тред от сообщения без треда, передайте его в message_id';
+
+const THREADS_NOT_SUPPORTED_NEXT_STEP =
+  'в этом чате нельзя создавать треды: используйте reply_to без message_id для ответа на ' +
+  'сообщение в ленте чата (или откройте родительский чат, если в chat был передан адрес треда)';
+
+const REPLY_IN_NEW_THREAD_NEXT_STEP =
+  'уберите reply_to, чтобы создать новый тред от message_id и отправить туда первое сообщение; ' +
+  'для цитирования в основном чате уберите message_id';
+
+/** План назначения до мутирующих кадров: либо готовый чат/тред, либо тред к созданию */
+type TargetPlan =
+  | { kind: 'ready'; chat: ChatRecord }
+  | { kind: 'create_thread'; parent: ChatRecord; starterMessageId: string };
+
+type TargetFailure = ThreadNotFound | ThreadsNotSupported | MessageNotFound | MessageInputInvalid;
 
 /**
- * Чат назначения: сам резолвнутый чат либо тред внутри него. Промах по треду это статус без
- * единого кадра: отправить в основной чат то, что предназначалось треду, хуже, чем не
- * отправить вовсе.
+ * Разрешает назначение и проверяет все предусловия БЕЗ единого записывающего кадра.
+ *
+ * Создание треда допускается ТОЛЬКО через `message_id` в родительском чате с включёнными
+ * тредами и существующим стартовым сообщением. `thread_id` остаётся строгим: опечатка в
+ * адресе треда обязана давать `thread_not_found`, а не создавать тред.
  */
 async function resolveTarget(
   deps: ToolDeps,
   chat: ChatRecord,
-  threadId: string | undefined,
-): Promise<ChatRecord | ThreadNotFound> {
-  if (threadId === undefined) {
-    return chat;
+  input: Pick<SendMessageInput, 'thread_id' | 'message_id' | 'reply_to'>,
+): Promise<TargetPlan | TargetFailure> {
+  if (input.thread_id !== undefined) {
+    const threadId = input.thread_id;
+    const notFound: ThreadNotFound = {
+      status: 'thread_not_found',
+      reason: `треда ${threadId} нет на сервере либо он начат не в чате ${chat.chat_id}`,
+      next_step: THREAD_NOT_FOUND_NEXT_STEP,
+    };
+    if (chat.parent_chat_id !== undefined) {
+      return threadId === chat.chat_id ? { kind: 'ready', chat } : notFound;
+    }
+    const found = await findThread(deps, { chatId: chat.chat_id, threadId });
+    return found === undefined
+      ? notFound
+      : { kind: 'ready', chat: toThreadChat(found.thread, chat, found.participant) };
   }
-  const notFound: ThreadNotFound = {
-    status: 'thread_not_found',
-    reason: `треда ${threadId} нет на сервере либо он начат не в чате ${chat.chat_id}`,
-    next_step: THREAD_NOT_FOUND_NEXT_STEP,
-  };
+
+  if (input.message_id === undefined) {
+    return { kind: 'ready', chat };
+  }
+
+  const starterId = input.message_id;
   if (chat.parent_chat_id !== undefined) {
-    return threadId === chat.chat_id ? chat : notFound;
+    if (starterId === chat.chat_id) {
+      return { kind: 'ready', chat };
+    }
+    return {
+      status: 'threads_not_supported',
+      reason:
+        `вложенные треды не поддерживаются: чат ${chat.chat_id} сам является тредом, и от ` +
+        `сообщения ${starterId} внутри него нельзя создать новый тред`,
+      next_step: THREADS_NOT_SUPPORTED_NEXT_STEP,
+    };
   }
-  const found = await findThread(deps, { chatId: chat.chat_id, threadId });
-  return found === undefined ? notFound : toThreadChat(found.thread, chat, found.participant);
+
+  const existing = await findThread(deps, { chatId: chat.chat_id, threadId: starterId });
+  if (existing !== undefined) {
+    return { kind: 'ready', chat: toThreadChat(existing.thread, chat, existing.participant) };
+  }
+
+  if (input.reply_to !== undefined) {
+    return {
+      status: 'invalid_input',
+      reason:
+        'нельзя передать reply_to при создании нового треда: внутри нового треда ещё нет ' +
+        'сообщений, которые можно процитировать',
+      next_step: REPLY_IN_NEW_THREAD_NEXT_STEP,
+    };
+  }
+
+  if (chat.threads_enabled !== true) {
+    return {
+      status: 'threads_not_supported',
+      reason: `в чате ${chat.chat_id} треды отключены или не поддерживаются`,
+      next_step: THREADS_NOT_SUPPORTED_NEXT_STEP,
+    };
+  }
+
+  const lookup = await fetchEventBySyncId(deps, { chatId: chat.chat_id, syncId: starterId });
+  if (lookup.event === undefined || stringOr(lookup.event['group_chat_id']) !== chat.chat_id) {
+    return messageNotFound(
+      `в чате ${chat.chat_id} нет сообщения ${starterId}, от которого можно создать тред`,
+    );
+  }
+
+  return { kind: 'create_thread', parent: chat, starterMessageId: starterId };
 }
 
 const REPLY_TARGET_NEXT_STEP =
@@ -310,16 +399,25 @@ export async function sendMessage(
   if (resolved.kind !== 'resolved') {
     return resolveFailure(resolved);
   }
-  const target = await resolveTarget(deps, resolved.chat, input.thread_id ?? input.message_id);
-  if ('status' in target) {
-    return target;
+  const plan = await resolveTarget(deps, resolved.chat, {
+    thread_id: input.thread_id,
+    message_id: input.message_id,
+    reply_to: input.reply_to,
+  });
+  if ('status' in plan) {
+    return plan;
   }
-  const chat = target;
 
+  /*
+   * Упоминания и цитата проверяются ДО создания нового треда: любой предметный отказ обязан
+   * завершаться без единого мутирующего кадра, чтобы в чате не оставался пустой тред.
+   * Участники нового треда совпадают с участниками родительского чата.
+   */
+  const mentionScope = plan.kind === 'ready' ? plan.chat : plan.parent;
   let text = input.text;
   let mentions: OutgoingMention[] = [];
   if (input.mentions !== undefined && input.mentions.length > 0) {
-    const prepared = await prepareMentions(deps, chat, input.text, input.mentions);
+    const prepared = await prepareMentions(deps, mentionScope, input.text, input.mentions);
     if ('status' in prepared) {
       return prepared;
     }
@@ -328,18 +426,32 @@ export async function sendMessage(
   }
 
   let reply: ReplyLink | undefined;
-  if (input.reply_to !== undefined) {
-    const resolvedReply = await resolveReplyLink(deps, chat, input.reply_to);
+  if (plan.kind === 'ready' && input.reply_to !== undefined) {
+    const resolvedReply = await resolveReplyLink(deps, plan.chat, input.reply_to);
     if ('status' in resolvedReply) {
       return resolvedReply;
     }
     reply = resolvedReply;
+  }
+
+  let chat: ChatRecord;
+  let threadCreated = false;
+  if (plan.kind === 'create_thread') {
+    const created = await createThread(deps, {
+      chatId: plan.parent.chat_id,
+      messageId: plan.starterMessageId,
+    });
+    chat = toThreadChat(created, plan.parent, created.active);
+    threadCreated = true;
+  } else {
+    chat = plan.chat;
   }
   const syncId = createRequestId();
 
   deps.logger.info('send_message: отправка', {
     chatId: chat.chat_id,
     parentChatId: chat.parent_chat_id,
+    threadCreated,
     syncId,
     textLength: text.length,
     isReply: reply !== undefined,
@@ -360,6 +472,7 @@ export async function sendMessage(
     chat_id: chat.chat_id,
     ...(chat.name !== undefined ? { chat_name: chat.name } : {}),
     ...(chat.parent_chat_id !== undefined ? { parent_chat_id: chat.parent_chat_id } : {}),
+    ...(threadCreated ? { thread_created: true } : {}),
     message_id: syncId,
     ...(ack.inserted_at !== undefined ? { inserted_at: ack.inserted_at } : {}),
     ...(reply !== undefined ? { reply_to: { message_id: reply.sync_id } } : {}),

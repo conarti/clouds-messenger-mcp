@@ -26,11 +26,13 @@ import { messageOf } from './errors.js';
 import { PhoenixReplyError } from '../transport/ws/PhoenixClient.js';
 import { asObject, numberOr, stringOr } from '../util/json.js';
 import { parseIso } from '../util/timestamps.js';
-import type { HistoryDeps } from './history.js';
+import { chatTopic, type HistoryDeps } from './history.js';
 import type { Message } from './messageShape.js';
 
 export const THREAD_LIST_EVENT = 'thread_list';
 export const THREAD_INFO_EVENT = 'thread_info';
+/** Создание нового треда от сообщения родительского чата: снято живой пробой */
+export const THREAD_NEW_EVENT = 'thread_new';
 /** Код отказа `thread_info` на неизвестный адрес: снят живой пробой */
 const THREAD_NOT_FOUND_ERROR = 'thread_not_found';
 
@@ -154,6 +156,50 @@ export async function fetchThreadInfo(
     return undefined;
   }
   return { ...record, active: asObject(raw)?.['active'] === true };
+}
+
+export interface CreateThreadInput {
+  /** Родительский чат, в котором лежит стартовое сообщение */
+  chatId: string;
+  /** `sync_id` стартового сообщения: он же станет `thread_id` нового треда */
+  messageId: string;
+}
+
+/**
+ * Создаёт новый тред от сообщения родительского чата.
+ *
+ * ФОРМА ПОДТВЕРЖДЕНА ЖИВОЙ ПРОБОЙ: событие `thread_new` уходит в топик родительского чата
+ * `groupchat:<chat_id>` с нагрузкой `{sync_id}`, а сервер отвечает `{thread_new: <запись>}`
+ * той же формы, что у `thread_info`, уже с набором ключей получателей `keys` и признаком
+ * участия `active: true`. Отдельный `thread_join` не требуется и не отправляется.
+ *
+ * `retry:false` передаётся ЯВНО: это мутирующий вызов, как и отправка сообщения.
+ */
+export async function createThread(
+  deps: HistoryDeps,
+  input: CreateThreadInput,
+): Promise<ThreadInfoRecord> {
+  const response = await deps.ws.request<unknown>(
+    chatTopic(input.chatId),
+    THREAD_NEW_EVENT,
+    { sync_id: input.messageId },
+    { retry: false },
+  );
+  const raw = asObject(response)?.[THREAD_NEW_EVENT];
+  const record = normalizeThread(raw);
+  if (record === undefined) {
+    throw new Error(
+      `сервер подтвердил создание треда для сообщения ${input.messageId}, но не вернул запись треда`,
+    );
+  }
+  const active = asObject(raw)?.['active'] === true;
+  deps.logger.info('тред создан', {
+    chatId: input.chatId,
+    threadId: record.thread_id,
+    active,
+    recipientKeys: record.key_ids.length,
+  });
+  return { ...record, active };
 }
 
 export interface FindThreadInput {

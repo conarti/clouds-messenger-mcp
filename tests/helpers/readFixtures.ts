@@ -34,6 +34,7 @@ export interface RawChatInput {
   membersCount?: number;
   updatedAt?: string;
   pinnedSyncId?: string;
+  threadsEnabled?: boolean;
   keys?: string[];
   /** Участники чата: у личного чата это я и собеседник */
   memberHuids?: string[];
@@ -54,7 +55,7 @@ export function makeRawChat(input: RawChatInput): Record<string, unknown> {
     inserted_at: '2026-09-01T07:00:00.000000Z',
     ...(input.pinnedSyncId !== undefined ? { message_pinned_sync_id: input.pinnedSyncId } : {}),
     chat_settings: { reactions: { available_reactions: null, reactions_enabled: null } },
-    threads_enabled: false,
+    threads_enabled: input.threadsEnabled ?? false,
     left: false,
     active: true,
   };
